@@ -1,3 +1,9 @@
+import {
+  isTimeoutExplicit,
+  timedFetch,
+  withOperationDeadline,
+  type TimeoutPolicy,
+} from '../utils/timeout';
 import { validateHorizonUrl, normalizeHorizonUrl } from '../utils/urls';
 import { logger } from '../utils/logger';
 
@@ -60,21 +66,14 @@ export interface EndpointComparisonOptions {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
 ): Promise<[Response, number]> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
   const start = Date.now();
-  try {
-    const response = await fetch(url, {
-      ...init,
-      signal: controller.signal,
-    });
-    return [response, Date.now() - start];
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  const response = await timedFetch(url, init, {
+    operation: 'compare-endpoints',
+    policy: timeoutMs === undefined ? undefined : { connectMs: timeoutMs, responseMs: timeoutMs },
+  });
+  return [response, Date.now() - start];
 }
 
 /** Sentinel type used for internal offline results before the final return. */
@@ -108,7 +107,7 @@ interface HorizonSuccess {
 
 async function tryHorizon(
   url: string,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
 ): Promise<HorizonSuccess | OfflineAttempt> {
   const validation = validateHorizonUrl(url);
   if (!validation.valid) {
@@ -192,7 +191,7 @@ interface SorobanSuccess {
 async function sorobanRpcCall<T>(
   url: string,
   method: string,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
 ): Promise<[T, number]> {
   const [response, elapsed] = await fetchWithTimeout(
     url,
@@ -225,7 +224,7 @@ async function sorobanRpcCall<T>(
 
 async function trySoroban(
   url: string,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
 ): Promise<SorobanSuccess | OfflineAttempt> {
   try {
     const [, healthLatencyMs] = await sorobanRpcCall<SorobanHealthResult>(
@@ -286,7 +285,10 @@ async function trySoroban(
  *    classify as "soroban-rpc".
  * 3. If both fail, classify as "unknown" and include the error message.
  */
-async function detectAndInspect(url: string, timeoutMs: number): Promise<EndpointComparisonEntry> {
+async function detectAndInspect(
+  url: string,
+  timeoutMs: number | undefined,
+): Promise<EndpointComparisonEntry> {
   // ── 1. Try Horizon ──────────────────────────────────────────────────────
   const horizonResult = await tryHorizon(url, timeoutMs);
 
@@ -375,7 +377,13 @@ export async function compareEndpoints(
   urls: string[],
   options: EndpointComparisonOptions = {},
 ): Promise<EndpointComparisonResult> {
-  const timeoutMs = options.timeout ?? 10000;
+  // Historical per-request default of 10s applies unless the user configured
+  // timeouts globally (env / --connect-timeout / --response-timeout).
+  const timeoutMs = options.timeout;
+  const legacyDefault: Partial<TimeoutPolicy> = {
+    ...(isTimeoutExplicit('connectMs') ? {} : { connectMs: 10_000 }),
+    ...(isTimeoutExplicit('responseMs') ? {} : { responseMs: 10_000 }),
+  };
   const deduplicated = [...new Set(urls.map((u) => u.trim()).filter(Boolean))];
 
   if (deduplicated.length === 0) {
@@ -387,7 +395,13 @@ export async function compareEndpoints(
   }
 
   const endpointResults = await Promise.all(
-    deduplicated.map((url) => detectAndInspect(url, timeoutMs)),
+    deduplicated.map((url) =>
+      withOperationDeadline(
+        'compare-endpoints',
+        () => detectAndInspect(url, timeoutMs),
+        timeoutMs === undefined ? legacyDefault : {},
+      ),
+    ),
   );
 
   const differences = detectDifferences(endpointResults);
